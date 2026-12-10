@@ -1,0 +1,54 @@
+name: Verify published Windows upgrade
+on: push
+permissions: {}
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 9
+    steps:
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:RUNNER_TEMP 'Milagre Installed'
+          $env:MILAGRE_USER_DATA_DIR = Join-Path $env:RUNNER_TEMP 'Milagre data'
+          $env:MILAGRE_WORKTREE_ROOT = Join-Path $env:RUNNER_TEMP 'worktrees'
+          $env:MILAGRE_CHATS_HOME = Join-Path $env:RUNNER_TEMP 'chats'
+          $versions = @('0.235.0-beta.1','0.235.0-beta.2')
+          $hashes = @('ddb1fbbd62048cceb913125e2c27b50c8fce1df477118a99e35fe5ba2c18242f','cc694eb7b31152223d397c39585a8bc0963e2afdfe30bf02f990547de1870308')
+          foreach ($version in $versions) {
+            $name = "Milagre-Setup-$version-x64.exe"
+            curl.exe -fsSL "https://github.com/the-ptf/milagre/releases/download/v$version/$name" -o $name
+            if ((Get-FileHash $name).Hash -ne $hashes[$versions.IndexOf($version)]) { throw 'Installer checksum mismatch' }
+            $argsList = @('/S','/currentuser')
+            if ($version -eq $versions[0]) { $argsList += "/D=$dest" }
+            $install = Start-Process "./$name" -ArgumentList $argsList -Wait -PassThru
+            if ($install.ExitCode) { throw "Installer exited $($install.ExitCode)" }
+            $exe = Join-Path $dest 'Milagre.exe'
+            Write-Host "Installed executable reports $((Get-Item $exe).VersionInfo.ProductVersion)"
+            $env:EXPECTED = $version
+            $app = Start-Process $exe -ArgumentList '--remote-debugging-port=19287' -PassThru
+            @'
+          const deadline = Date.now() + 90000;
+          while (Date.now() < deadline) {
+            try {
+              const pages = await (await fetch('http://127.0.0.1:19287/json/list')).json();
+              for (const p of pages.filter(x => x.type === 'page')) {
+                const ws = new WebSocket(p.webSocketDebuggerUrl);
+                await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+                const result = new Promise(ok => ws.onmessage = e => ok(JSON.parse(e.data)));
+                ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{expression:'window.milagre?.getAppVersion?.()',awaitPromise:true,returnByValue:true}}));
+                const got = (await result)?.result?.result?.value;
+                ws.close();
+                if (got) {
+                  console.log('Milagre reports', got);
+                  process.exit(got === process.env.EXPECTED ? 0 : 1);
+                }
+              }
+            } catch {}
+            await new Promise(ok => setTimeout(ok,500));
+          }
+          process.exit(1);
+          '@ | node --input-type=module
+            if ($LASTEXITCODE) { throw "App did not report $version" }
+            $app.CloseMainWindow() | Out-Null
+          }
