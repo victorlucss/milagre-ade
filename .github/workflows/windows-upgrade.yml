@@ -31,21 +31,27 @@ jobs:
           $ui = [System.Windows.Automation.AutomationElement]
           $end = (Get-Date).AddMinutes(2)
           $last = ''
+          $seen = @{}
           $ts = [System.Windows.Automation.TreeScope]
           $cond = [System.Windows.Automation.Condition]::TrueCondition
           do {
-            $installed = Get-ChildItem 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Milagre' | Select-Object -First 1
+            $bundle = Join-Path $dest 'resources/app.asar'
+            $version = if (Test-Path $bundle) { node read-version.cjs $bundle } else { '' }
             $apps = @(Get-CimInstance Win32_Process -Filter "Name = 'Milagre.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch ' --type=|ELECTRON_RUN_AS_NODE' })
             $relaunched = @($apps | Where-Object { $_.ProcessId -ne [int]$env:OLD_PID -and $_.CommandLine -notmatch '\.cjs|\.mjs' })
             $old = Get-Process -Id $env:OLD_PID -ErrorAction SilentlyContinue
             $windows = @($ui::RootElement.FindAll($ts::Children,$cond))
             $captions = @(foreach ($window in $windows) { $window.Current.Name })
-            $summary = "Installed=$($installed.DisplayVersion) old=$([bool]$old) new=$($relaunched.Count) windows=$($captions -join ', ')"
+            $summary = "Installed=$version old=$([bool]$old) new=$($relaunched.Count) windows=$($captions -join ', ')"
             if ($summary -ne $last) { Write-Host $summary; $last = $summary }
             foreach ($w in $windows) {
               if ($w.Current.Name -notmatch '^Milagre( [\d.\-a-z]+)? Setup$|^Milagre Setup') { continue }
               $process = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
-              if (!$process -or $process.Path -notlike "$env:LOCALAPPDATA\*\pending\*.exe") { continue }
+              if (!$process) { continue }
+              $buttons = @($w.FindAll($ts::Descendants,$cond) | Where-Object { $_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' } | ForEach-Object { $_.Current.Name })
+              $key = "$($process.Path) $($buttons -join ', ')"
+              if (!$seen.ContainsKey($key)) { Write-Host "Setup controls: $key"; $seen[$key] = $true }
+              if ((Get-FileHash -LiteralPath $process.Path).Hash -ne 'cc694eb7b31152223d397c39585a8bc0963e2afdfe30bf02f990547de1870308') { continue }
               $items = @($w.FindAll($ts::Descendants,$cond))
               foreach ($item in $items) {
                 if ($item.Current.ControlType.ProgrammaticName -ne 'ControlType.Button' -or !$item.Current.IsEnabled) { continue }
@@ -55,11 +61,11 @@ jobs:
                 break
               }
             }
-            if (!$old -and $installed.DisplayVersion -eq $env:TARGET_VERSION -and $relaunched.Count) { break }
-            Start-Sleep -Seconds 1
+            if (!$old -and $version -eq $env:TARGET_VERSION -and $relaunched.Count) { break }
+            Start-Sleep -Seconds 2
           } while ((Get-Date) -lt $end)
-          Write-Host "Registry version: $($installed.DisplayVersion), target: $env:TARGET_VERSION, old process alive: $([bool]$old), new process count: $($relaunched.Count)"
-          if ($old -or $installed.DisplayVersion -ne $env:TARGET_VERSION -or !$relaunched.Count) { throw 'Upgrade and relaunch not verified' }
+          Write-Host "Installed app bundle version: $version, target: $env:TARGET_VERSION, old process alive: $([bool]$old), new process count: $($relaunched.Count)"
+          if ($old -or $version -ne $env:TARGET_VERSION -or !$relaunched.Count) { throw 'Upgrade and relaunch not verified' }
           if (Test-NetConnection 127.0.0.1 -Port 19287 -InformationLevel Quiet) {
             node verify.mjs after
             if ($LASTEXITCODE) { throw 'Relaunched app version mismatch' }
