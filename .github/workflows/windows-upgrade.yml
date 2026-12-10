@@ -1,54 +1,42 @@
-name: Verify published Windows upgrade
+name: Verify updates from the Windows About screen
 on: push
-permissions: {}
+permissions:
+  contents: read
 jobs:
   upgrade:
     runs-on: windows-latest
-    timeout-minutes: 9
+    timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
       - shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
           $dest = Join-Path $env:RUNNER_TEMP 'Milagre Installed'
-          $env:MILAGRE_USER_DATA_DIR = Join-Path $env:RUNNER_TEMP 'Milagre data'
-          $env:MILAGRE_WORKTREE_ROOT = Join-Path $env:RUNNER_TEMP 'worktrees'
-          $env:MILAGRE_CHATS_HOME = Join-Path $env:RUNNER_TEMP 'chats'
-          $versions = @('0.235.0-beta.1','0.235.0-beta.2')
-          $hashes = @('ddb1fbbd62048cceb913125e2c27b50c8fce1df477118a99e35fe5ba2c18242f','cc694eb7b31152223d397c39585a8bc0963e2afdfe30bf02f990547de1870308')
-          foreach ($version in $versions) {
-            $name = "Milagre-Setup-$version-x64.exe"
-            curl.exe -fsSL "https://github.com/the-ptf/milagre/releases/download/v$version/$name" -o $name
-            if ((Get-FileHash $name).Hash -ne $hashes[$versions.IndexOf($version)]) { throw 'Installer checksum mismatch' }
-            $argsList = @('/S','/currentuser')
-            if ($version -eq $versions[0]) { $argsList += "/D=$dest" }
-            $install = Start-Process "./$name" -ArgumentList $argsList -Wait -PassThru
-            if ($install.ExitCode) { throw "Installer exited $($install.ExitCode)" }
-            $exe = Join-Path $dest 'Milagre.exe'
-            Write-Host "Installed executable reports $((Get-Item $exe).VersionInfo.ProductVersion)"
-            $env:EXPECTED = $version
-            $app = Start-Process $exe -ArgumentList '--remote-debugging-port=19287' -PassThru
-            @'
-          const deadline = Date.now() + 90000;
-          while (Date.now() < deadline) {
-            try {
-              const pages = await (await fetch('http://127.0.0.1:19287/json/list')).json();
-              for (const p of pages.filter(x => x.type === 'page')) {
-                const ws = new WebSocket(p.webSocketDebuggerUrl);
-                await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
-                const result = new Promise(ok => ws.onmessage = e => ok(JSON.parse(e.data)));
-                ws.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{expression:'window.milagre?.getAppVersion?.()',awaitPromise:true,returnByValue:true}}));
-                const got = (await result)?.result?.result?.value;
-                ws.close();
-                if (got) {
-                  console.log('Milagre reports', got);
-                  process.exit(got === process.env.EXPECTED ? 0 : 1);
-                }
-              }
-            } catch {}
-            await new Promise(ok => setTimeout(ok,500));
-          }
-          process.exit(1);
-          '@ | node --input-type=module
-            if ($LASTEXITCODE) { throw "App did not report $version" }
-            $app.CloseMainWindow() | Out-Null
+          $name = 'Milagre-Setup-0.234.0-beta.7-x64.exe'
+          curl.exe -fsSL "https://github.com/the-ptf/milagre/releases/download/v0.234.0-beta.7/$name" -o $name
+          if ((Get-FileHash $name).Hash -ne 'cc27afe2b2a5a356192aea376e2a9a560e822df2b202aa909a515568aba73afc') { throw 'Installer checksum mismatch' }
+          $install = Start-Process "./$name" -ArgumentList @('/S','/currentuser',"/D=$dest") -Wait -PassThru
+          if ($install.ExitCode) { throw "Installer exited $($install.ExitCode)" }
+          $exe = Join-Path $dest 'Milagre.exe'
+          $app = Start-Process $exe -ArgumentList '--remote-debugging-port=19287' -PassThru
+          "OLD_PID=$($app.Id)" >> $env:GITHUB_ENV
+          node verify.mjs
+          if ($LASTEXITCODE) { throw 'Update request failed' }
+      - shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'Milagre Installed'
+          $exe = Join-Path $dest 'Milagre.exe'
+          $end = (Get-Date).AddMinutes(3)
+          do {
+            $installed = Get-ChildItem 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Milagre' | Select-Object -First 1
+            $apps = @(Get-CimInstance Win32_Process -Filter "Name = 'Milagre.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch ' --type=|ELECTRON_RUN_AS_NODE' })
+            $relaunched = @($apps | Where-Object { $_.ProcessId -ne [int]$env:OLD_PID -and $_.CommandLine -notmatch '\.cjs|\.mjs' })
+            $old = Get-Process -Id $env:OLD_PID -ErrorAction SilentlyContinue
+            if (!$old -and $installed.DisplayVersion -eq $env:TARGET_VERSION -and $relaunched.Count) { break }
+            Start-Sleep -Seconds 1
+          } while ((Get-Date) -lt $end)
+          Write-Host "Registry version: $($installed.DisplayVersion), target: $env:TARGET_VERSION, old process alive: $([bool]$old), new process count: $($relaunched.Count)"
+          if ($old -or $installed.DisplayVersion -ne $env:TARGET_VERSION -or !$relaunched.Count) { throw 'Upgrade and relaunch not verified' }
+          if (Test-NetConnection 127.0.0.1 -Port 19287 -InformationLevel Quiet) {
+            node verify.mjs after
+            if ($LASTEXITCODE) { throw 'Relaunched app version mismatch' }
           }
