@@ -19,18 +19,42 @@ jobs:
           $exe = Join-Path $dest 'Milagre.exe'
           $app = Start-Process $exe -ArgumentList '--remote-debugging-port=19287' -PassThru
           "OLD_PID=$($app.Id)" >> $env:GITHUB_ENV
+          Get-CimInstance Win32_Process -Filter "Name = 'Milagre.exe'" | Select-Object ProcessId,ParentProcessId | Format-Table
           node verify.mjs
           if ($LASTEXITCODE) { throw 'Update request failed' }
       - shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP 'Milagre Installed'
           $exe = Join-Path $dest 'Milagre.exe'
-          $end = (Get-Date).AddMinutes(3)
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          $ui = [System.Windows.Automation.AutomationElement]
+          $end = (Get-Date).AddMinutes(2)
+          $last = ''
+          $ts = [System.Windows.Automation.TreeScope]
+          $cond = [System.Windows.Automation.Condition]::TrueCondition
           do {
             $installed = Get-ChildItem 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'Milagre' | Select-Object -First 1
             $apps = @(Get-CimInstance Win32_Process -Filter "Name = 'Milagre.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine -notmatch ' --type=|ELECTRON_RUN_AS_NODE' })
             $relaunched = @($apps | Where-Object { $_.ProcessId -ne [int]$env:OLD_PID -and $_.CommandLine -notmatch '\.cjs|\.mjs' })
             $old = Get-Process -Id $env:OLD_PID -ErrorAction SilentlyContinue
+            $windows = @($ui::RootElement.FindAll($ts::Children,$cond))
+            $captions = @(foreach ($window in $windows) { $window.Current.Name })
+            $summary = "Installed=$($installed.DisplayVersion) old=$([bool]$old) new=$($relaunched.Count) windows=$($captions -join ', ')"
+            if ($summary -ne $last) { Write-Host $summary; $last = $summary }
+            foreach ($w in $windows) {
+              if ($w.Current.Name -notmatch '^Milagre( [\d.\-a-z]+)? Setup$|^Milagre Setup') { continue }
+              $process = Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue
+              if (!$process -or $process.Path -notlike "$env:LOCALAPPDATA\*\pending\*.exe") { continue }
+              $items = @($w.FindAll($ts::Descendants,$cond))
+              foreach ($item in $items) {
+                if ($item.Current.ControlType.ProgrammaticName -ne 'ControlType.Button' -or !$item.Current.IsEnabled) { continue }
+                if (($item.Current.Name -replace '&','') -notmatch '^(Next( >)?|Install|Finish)$') { continue }
+                Write-Host "Installer window: $($w.Current.Name); selecting: $($item.Current.Name)"
+                $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                break
+              }
+            }
             if (!$old -and $installed.DisplayVersion -eq $env:TARGET_VERSION -and $relaunched.Count) { break }
             Start-Sleep -Seconds 1
           } while ((Get-Date) -lt $end)
